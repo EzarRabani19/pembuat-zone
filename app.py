@@ -1,103 +1,161 @@
-import streamlit as st
+import re
+import numpy as np
 import pandas as pd
+import streamlit as st
 
-st.set_page_config(page_title="Well Tops CSV Builder", layout="centered")
+st.set_page_config(page_title="LAS to CSV Converter", layout="wide")
 
-st.title("🛠️ Well Tops CSV Generator")
-st.caption("Buat dan export file CSV format `WELL, TOPS, MD` untuk import ke ESCA / Petrel / software subsurface.")
+st.title("📄 LAS → CSV Converter")
+st.caption("Konversi isi data file `.las` (depth + kurva log) langsung ke `.csv`, dengan opsi menyertakan kolom `WELL` dan format null value.")
 
-# Inisialisasi data awal sesuai template gambar
-if "tops_df" not in st.session_state:
-    st.session_state.tops_df = pd.DataFrame({
-        "WELL": ["WELL-1"] * 9,
-        "TOPS": [
-            "Z-A_TOP", "Z-A_BASE", "Z-B_SAND",
-            "Z-C_TOP", "Z-C_PAY", "Z-D_TOP",
-            "Z-E_TOP", "Z-E_PAY", "Z-E_BASE"
-        ],
-        "MD": [550.00, 650.00, 705.00, 760.00, 795.00, 840.00, 980.00, 1045.00, 1105.00]
-    })
 
-# Sidebar untuk aksi cepat
-with st.sidebar:
-    st.header("⚡ Tambah Cepat (Quick Add)")
-    with st.form("quick_add_form", clear_on_submit=True):
-        q_well = st.text_input("Nama Well", value="WELL-1")
-        q_tops = st.text_input("Nama TOPS", placeholder="contoh: Z-F_TOP")
-        q_md = st.number_input("Measured Depth (MD)", min_value=0.0, step=0.5, format="%.2f")
-        submitted = st.form_submit_button("Tambahkan Baris")
-        
-        if submitted:
-            if q_well.strip() and q_tops.strip():
-                new_row = pd.DataFrame([{"WELL": q_well.strip(), "TOPS": q_tops.strip(), "MD": float(q_md)}])
-                st.session_state.tops_df = pd.concat([st.session_state.tops_df, new_row], ignore_index=True)
-                st.success(f"Ditambahkan: {q_well} - {q_tops}")
+def parse_las_to_dataframe(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, float]:
+    text = file_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+
+    section = None
+    well_name = filename.rsplit(".", 1)[0]
+    null_val = -999.25
+    curves = []
+    rows = []
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        if line.startswith("~"):
+            sec = line[1:].strip().upper()
+            if sec.startswith("V"):
+                section = "V"
+            elif sec.startswith("W"):
+                section = "W"
+            elif sec.startswith("C"):
+                section = "C"
+            elif sec.startswith("A"):
+                section = "A"
             else:
-                st.warning("Nama WELL dan TOPS tidak boleh kosong.")
+                section = "OTHER"
+            continue
 
-    st.divider()
-    st.subheader("Opsi Tabel")
-    if st.button("Urutkan (WELL & MD)", use_container_width=True):
-        st.session_state.tops_df = st.session_state.tops_df.sort_values(
-            by=["WELL", "MD"], ascending=[True, True]
-        ).reset_index(drop=True)
-        st.rerun()
+        if section in ("V", "W"):
+            m = re.match(r"^([A-Za-z0-9_]+)\s*\.\s*([^:]*)(?::(.*))?$", line)
+            if m:
+                code = m.group(1).strip().upper()
+                val = m.group(2).strip()
+                if code == "WELL" and val:
+                    well_name = val
+                elif code == "NULL":
+                    try:
+                        null_val = float(val)
+                    except ValueError:
+                        pass
 
-    if st.button("Kosongkan Tabel", use_container_width=True):
-        st.session_state.tops_df = pd.DataFrame(columns=["WELL", "TOPS", "MD"])
-        st.rerun()
+        elif section == "C":
+            m = re.match(r"^([A-Za-z0-9_]+)\s*\.", line)
+            if m:
+                curves.append(m.group(1).strip().upper())
 
-# Editor tabel utama
-st.subheader("Edit Data Well Tops")
-st.info("Tips: Kamu bisa klik dua kali sel untuk mengedit, tambah baris di paling bawah, atau hapus baris dengan memilihnya lalu tekan tombol Delete.")
+        elif section == "A":
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    rows.append([float(p) for p in parts])
+                except ValueError:
+                    continue
 
-edited_df = st.data_editor(
-    st.session_state.tops_df,
-    num_rows="dynamic",
-    use_container_width=True,
-    column_config={
-        "WELL": st.column_config.TextColumn("WELL", required=True),
-        "TOPS": st.column_config.TextColumn("TOPS", required=True),
-        "MD": st.column_config.NumberColumn("MD", format="%.2f", min_value=0.0, required=True),
-    },
-    hide_index=True
+    if not rows:
+        return pd.DataFrame(), well_name, null_val
+
+    max_cols = max(len(r) for r in rows)
+    padded = [r + [np.nan] * (max_cols - len(r)) for r in rows]
+    cols = curves[:max_cols] if len(curves) >= max_cols else (
+        curves + [f"CURVE_{i}" for i in range(len(curves), max_cols)]
+    )
+
+    df = pd.DataFrame(padded, columns=cols)
+    df.insert(0, "WELL", well_name)
+    return df, well_name, null_val
+
+
+uploaded_files = st.file_uploader(
+    "Upload file `.las`",
+    type=["las"],
+    accept_multiple_files=True,
 )
 
-# Sinkronisasi perubahan ke session_state
-st.session_state.tops_df = edited_df
+if not uploaded_files:
+    st.info("Upload satu atau beberapa file `.las` untuk mulai mengonversi ke CSV.")
+    st.stop()
 
-# Persiapan export CSV
-st.divider()
-st.subheader("Export ke CSV")
+col_opt1, col_opt2, col_opt3, col_opt4 = st.columns(4)
+with col_opt1:
+    include_well = st.checkbox("Sertakan kolom `WELL`", value=True)
+with col_opt2:
+    replace_null_nan = st.checkbox("Ubah nilai NULL LAS jadi kosong (NaN)", value=False)
+with col_opt3:
+    merge_files = st.checkbox("Gabungkan semua file jadi 1 CSV", value=True)
+with col_opt4:
+    delimiter = st.selectbox("Separator CSV", [",", ";", "\t"], format_func=lambda x: {";": "Semicolon (;)", "\t": "Tab"} .get(x, "Comma (,)"))
 
-col1, col2 = st.columns([2, 1])
-with col1:
-    file_name = st.text_input("Nama File Output", value="well_tops.csv")
-with col2:
-    st.write("")
-    st.write("")
-    # Pastikan ekstensi .csv
-    if not file_name.endswith(".csv"):
-        file_name += ".csv"
+parsed_items = []
+for f in uploaded_files:
+    df, well_name, null_val = parse_las_to_dataframe(f.getvalue(), f.name)
+    if df.empty:
+        st.warning(f"Tidak ada data `~ASCII` terbaca pada `{f.name}`.")
+        continue
 
-# Format MD menjadi 2 angka desimal saat di-export
-export_df = edited_df.copy()
-export_df = export_df.dropna(subset=["WELL", "TOPS", "MD"])
-if not export_df.empty:
-    export_df["MD"] = export_df["MD"].astype(float).map(lambda x: f"{x:.2f}")
+    if replace_null_nan:
+        num_cols = [c for c in df.columns if c != "WELL"]
+        for c in num_cols:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+            df.loc[np.isclose(df[c], null_val, atol=1e-4), c] = np.nan
 
-csv_data = export_df.to_csv(index=False).encode("utf-8")
+    if not include_well and "WELL" in df.columns:
+        df = df.drop(columns=["WELL"])
 
-st.download_button(
-    label="📥 Download CSV",
-    data=csv_data,
-    file_name=file_name,
-    mime="text/csv",
-    type="primary",
-    use_container_width=True,
-    disabled=export_df.empty
-)
+    parsed_items.append((f.name, well_name, df))
 
-# Preview raw CSV
-with st.expander("Lihat Preview Raw CSV"):
-    st.code(csv_data.decode("utf-8"), language="csv")
+if not parsed_items:
+    st.stop()
+
+# Filter kolom opsional
+all_cols = list(dict.fromkeys(c for _, _, d in parsed_items for c in d.columns))
+selected_cols = st.multiselect("Pilih kolom yang di-export", options=all_cols, default=all_cols)
+
+if not selected_cols:
+    st.warning("Pilih minimal 1 kolom.")
+    st.stop()
+
+prepared = [(fname, well, d.reindex(columns=selected_cols)) for fname, well, d in parsed_items]
+
+if merge_files:
+    merged_df = pd.concat([d for _, _, d in prepared], ignore_index=True)
+    st.subheader(f"Preview CSV Gabungan ({len(merged_df):,} baris × {len(merged_df.columns)} kolom)")
+    st.dataframe(merged_df.head(200), use_container_width=True, hide_index=True)
+
+    csv_bytes = merged_df.to_csv(index=False, sep=delimiter).encode("utf-8")
+    out_name = st.text_input("Nama file output", value="las_converted.csv")
+    if not out_name.endswith(".csv"):
+        out_name += ".csv"
+
+    st.download_button(
+        "📥 Download CSV",
+        data=csv_bytes,
+        file_name=out_name,
+        mime="text/csv",
+        type="primary",
+    )
+else:
+    for fname, well, df in prepared:
+        st.subheader(f"{fname} — Well: `{well}` ({len(df):,} baris)")
+        st.dataframe(df.head(100), use_container_width=True, hide_index=True)
+        csv_bytes = df.to_csv(index=False, sep=delimiter).encode("utf-8")
+        base = fname.rsplit(".", 1)[0]
+        st.download_button(
+            f"📥 Download {base}.csv",
+            data=csv_bytes,
+            file_name=f"{base}.csv",
+            mime="text/csv",
+            key=f"dl_{fname}",
+        )
