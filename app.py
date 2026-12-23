@@ -3,20 +3,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="LAS to Well Tops CSV", layout="wide")
-
-st.title("🛢️ LAS → CSV (`WELL`, `TOPS`, `MD`)")
-st.caption("Upload file `.las` dan langsung export CSV berformat `WELL, TOPS, MD` (dengan 2 angka desimal).")
-
-# Nama template zona sesuai contoh (Z-A_TOP s/d Z-E_BASE)
-DEFAULT_TOP_NAMES = [
-    "Z-A_TOP", "Z-A_BASE", "Z-B_SAND",
-    "Z-C_TOP", "Z-C_PAY", "Z-D_TOP",
-    "Z-E_TOP", "Z-E_PAY", "Z-E_BASE",
-]
+st.set_page_config(page_title="LAS → Well Tops CSV (Accurate)", layout="wide")
+st.title("🎯 LAS → Well Tops CSV (`WELL`, `TOPS`, `MD`)")
+st.caption("Prioritas akurasi: baca tops di `.las` (jika ada), cocokan dengan referensi zonasi, validasi rentang MD, dan opsional snap ke gradien kurva.")
 
 
-def parse_las(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, float]:
+def parse_las(file_bytes: bytes, filename: str) -> dict:
     text = file_bytes.decode("utf-8", errors="replace")
     lines = text.splitlines()
 
@@ -25,6 +17,7 @@ def parse_las(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, floa
     null_val = -999.25
     curves = []
     rows = []
+    embedded_tops = []
 
     for raw_line in lines:
         line = raw_line.strip()
@@ -41,6 +34,8 @@ def parse_las(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, floa
                 section = "C"
             elif sec.startswith("A"):
                 section = "A"
+            elif sec.startswith("P") or sec.startswith("O"):
+                section = "META"
             else:
                 section = "OTHER"
             continue
@@ -48,8 +43,7 @@ def parse_las(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, floa
         if section in ("V", "W"):
             m = re.match(r"^([A-Za-z0-9_]+)\s*\.\s*([^:]*)(?::(.*))?$", line)
             if m:
-                code = m.group(1).strip().upper()
-                val = m.group(2).strip()
+                code, val = m.group(1).strip().upper(), m.group(2).strip()
                 if code == "WELL" and val:
                     well_name = val
                 elif code == "NULL":
@@ -57,170 +51,127 @@ def parse_las(file_bytes: bytes, filename: str) -> tuple[pd.DataFrame, str, floa
                         null_val = float(val)
                     except ValueError:
                         pass
-
         elif section == "C":
             m = re.match(r"^([A-Za-z0-9_]+)\s*\.", line)
             if m:
                 curves.append(m.group(1).strip().upper())
-
         elif section == "A":
             parts = line.split()
             if len(parts) >= 2:
                 try:
                     rows.append([float(p) for p in parts])
                 except ValueError:
-                    continue
+                    pass
+        elif section == "META":
+            # Tangkap baris seperti: Z-A_TOP = 550.00 atau TOP_A: 550.0
+            m = re.match(r"^([A-Za-z0-9_\-]+)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                embedded_tops.append((m.group(1).strip(), float(m.group(2))))
 
     if not rows:
-        return pd.DataFrame(), well_name, null_val
+        return {"well": well_name, "df": pd.DataFrame(), "embedded_tops": embedded_tops, "null": null_val}
 
     max_cols = max(len(r) for r in rows)
     padded = [r + [np.nan] * (max_cols - len(r)) for r in rows]
     cols = curves[:max_cols] if len(curves) >= max_cols else (
         curves + [f"CURVE_{i}" for i in range(len(curves), max_cols)]
     )
-
     df = pd.DataFrame(padded, columns=cols)
     for c in df.columns:
         df[c] = pd.to_numeric(df[c], errors="coerce")
         df.loc[np.isclose(df[c], null_val, atol=1e-4), c] = np.nan
 
-    return df, well_name, null_val
+    return {"well": well_name, "df": df, "embedded_tops": embedded_tops, "null": null_val}
 
 
-def pick_gr_column(df: pd.DataFrame) -> str | None:
-    priority = ["GRSG", "GR", "SGR", "CGR", "GAMMA"]
-    for p in priority:
-        for col in df.columns[1:]:
-            if col.upper() == p:
-                return col
-    for col in df.columns[1:]:
-        if "GR" in col.upper():
-            return col
-    return df.columns[1] if len(df.columns) > 1 else None
-
-
-def las_to_well_tops(df: pd.DataFrame, well_name: str, method: str, gr_cutoff: float, min_thick: float) -> pd.DataFrame:
-    if df.empty or len(df.columns) < 1:
-        return pd.DataFrame(columns=["WELL", "TOPS", "MD"])
-
+def snap_md_to_gradient(df: pd.DataFrame, target_md: float, tol: float) -> float:
+    if df.empty or tol <= 0:
+        return target_md
     depth_col = df.columns[0]
-    valid = df.dropna(subset=[depth_col]).sort_values(by=depth_col)
-    if valid.empty:
-        return pd.DataFrame(columns=["WELL", "TOPS", "MD"])
+    sub = df.dropna(subset=[depth_col]).sort_values(by=depth_col)
+    depths = sub[depth_col].to_numpy(dtype=float)
+    mask = np.abs(depths - target_md) <= tol
+    if mask.sum() < 3:
+        return target_md
 
-    min_md = float(valid[depth_col].min())
-    max_md = float(valid[depth_col].max())
+    # Skor gradien gabungan dari kurva numerik yang tersedia (selain depth)
+    scores = np.zeros_like(depths)
+    used = 0
+    for c in sub.columns[1:]:
+        vals = sub[c].interpolate(limit_direction="both").to_numpy(dtype=float)
+        if np.all(np.isnan(vals)):
+            continue
+        smooth = pd.Series(vals).rolling(5, min_periods=1, center=True).median().to_numpy()
+        grad = np.abs(np.gradient(smooth, depths, edge_order=1))
+        scale = np.nanpercentile(grad, 95) or 1.0
+        scores += np.nan_to_num(grad / scale, nan=0.0)
+        used += 1
 
-    records = []
+    if used == 0:
+        return target_md
 
-    if method == "Otomatis dari GR / Kurva (Sand-Shale Cutoff)":
-        curve_col = pick_gr_column(valid)
-        if curve_col is None or valid[curve_col].dropna().empty:
-            return pd.DataFrame(columns=["WELL", "TOPS", "MD"])
-
-        sub = valid[[depth_col, curve_col]].dropna().copy()
-        sub["STATE"] = np.where(sub[curve_col] <= gr_cutoff, "SAND", "SHALE")
-        sub["CHANGE"] = sub["STATE"] != sub["STATE"].shift(1)
-        transitions = sub[sub["CHANGE"]].reset_index(drop=True)
-
-        zone_idx = 1
-        last_md = None
-        for _, row in transitions.iterrows():
-            md_val = float(row[depth_col])
-            if last_md is not None and (md_val - last_md) < min_thick:
-                continue
-            label = f"Z-{zone_idx}_{row['STATE']}"
-            records.append({"WELL": well_name, "TOPS": label, "MD": round(md_val, 2)})
-            last_md = md_val
-            zone_idx += 1
-
-    else:
-        # Template 9 marker proporsional (Z-A_TOP s/d Z-E_BASE)
-        fracs = np.linspace(0.0, 0.90, len(DEFAULT_TOP_NAMES))
-        for name, frac in zip(DEFAULT_TOP_NAMES, fracs):
-            md_val = min_md + frac * (max_md - min_md)
-            records.append({"WELL": well_name, "TOPS": name, "MD": round(md_val, 2)})
-
-    return pd.DataFrame(records, columns=["WELL", "TOPS", "MD"])
+    cand_idx = np.where(mask)[0]
+    best_i = cand_idx[int(np.argmax(scores[cand_idx]))]
+    return float(depths[best_i])
 
 
-# UI
-uploaded_files = st.file_uploader(
-    "Upload file `.las` (bisa banyak well sekaligus)",
-    type=["las"],
-    accept_multiple_files=True,
-)
+las_files = st.file_uploader("1. Upload file `.las`", type=["las"], accept_multiple_files=True)
+ref_file = st.file_uploader("2. (Disarankan) Upload referensi tops CSV/XLSX (kolom `WELL`, `TOPS`, `MD`)", type=["csv", "xlsx"])
 
-c1, c2, c3 = st.columns([1.8, 1, 1])
+c1, c2, c3 = st.columns(3)
 with c1:
-    method = st.selectbox(
-        "Cara otomatis isi kolom `TOPS` & `MD`",
-        [
-            "Template 9 Marker (Z-A_TOP s/d Z-E_BASE)",
-            "Otomatis dari GR / Kurva (Sand-Shale Cutoff)",
-        ],
-    )
+    strict_range = st.checkbox("Filter MD di luar rentang LAS", value=True)
 with c2:
-    gr_cutoff = st.number_input("Cutoff GR (API)", value=65.0, step=5.0, disabled="GR" not in method)
+    enable_snap = st.checkbox("Snap MD ke gradien kurva terdekat", value=False)
 with c3:
-    min_thick = st.number_input("Tebal min. zona (m)", value=10.0, step=1.0, disabled="GR" not in method)
+    snap_tol = st.number_input("Radius snap (±m)", min_value=0.5, max_value=50.0, value=3.0, step=0.5, disabled=not enable_snap)
 
-if not uploaded_files:
-    st.info("Upload file `.las` untuk langsung membuat tabel `WELL`, `TOPS`, `MD` dan file CSV-nya.")
+if not las_files:
     st.stop()
 
-all_tops = []
-for f in uploaded_files:
-    df_las, well_name, _ = parse_las(f.getvalue(), f.name)
-    tops_df = las_to_well_tops(df_las, well_name, method, gr_cutoff, min_thick)
-    if not tops_df.empty:
-        all_tops.append(tops_df)
-    else:
-        st.warning(f"Data depth valid tidak ditemukan di `{f.name}`.")
+parsed = [parse_las(f.getvalue(), f.name) for f in las_files]
+well_map = {p["well"]: p for p in parsed}
 
-if not all_tops:
+ref_df = None
+if ref_file is not None:
+    ref_df = pd.read_csv(ref_file) if ref_file.name.lower().endswith(".csv") else pd.read_excel(ref_file)
+    ref_df.columns = [str(c).strip().upper() for c in ref_df.columns]
+
+rows_out = []
+for p in parsed:
+    well = p["well"]
+    df = p["df"]
+    depth_col = df.columns[0] if not df.empty else None
+    min_md = float(df[depth_col].min()) if depth_col and not df[depth_col].dropna().empty else None
+    max_md = float(df[depth_col].max()) if depth_col and not df[depth_col].dropna().empty else None
+
+    candidates = []
+    if ref_df is not None and {"WELL", "TOPS", "MD"}.issubset(ref_df.columns):
+        sub_ref = ref_df[ref_df["WELL"].astype(str).str.strip() == well]
+        for _, r in sub_ref.iterrows():
+            candidates.append((str(r["TOPS"]).strip(), float(r["MD"]), "REF_TABLE"))
+    elif p["embedded_tops"]:
+        for name, md in p["embedded_tops"]:
+            candidates.append((name, float(md), "LAS_META"))
+
+    for top_name, md_val, src in candidates:
+        if strict_range and min_md is not None and max_md is not None:
+            if not (min_md <= md_val <= max_md):
+                continue
+        final_md = snap_md_to_gradient(df, md_val, snap_tol) if enable_snap else md_val
+        rows_out.append({"WELL": well, "TOPS": top_name, "MD": round(final_md, 2), "SOURCE": src})
+
+out_df = pd.DataFrame(rows_out, columns=["WELL", "TOPS", "MD", "SOURCE"])
+if out_df.empty:
+    st.warning("Belum ada tops akurat yang cocok. Upload file referensi `WELL,TOPS,MD` (atau cek kesamaan nama `WELL` dengan header `.las`).")
     st.stop()
 
-result_df = pd.concat(all_tops, ignore_index=True)
+st.subheader("Review Hasil (edit jika perlu)")
+edited = st.data_editor(out_df, num_rows="dynamic", use_container_width=True, hide_index=True)
 
-st.subheader("Hasil (`WELL`, `TOPS`, `MD`) — Bisa Langsung Diedit")
-edited_df = st.data_editor(
-    result_df,
-    num_rows="dynamic",
-    use_container_width=True,
-    hide_index=True,
-    column_config={
-        "WELL": st.column_config.TextColumn("WELL", required=True),
-        "TOPS": st.column_config.TextColumn("TOPS", required=True),
-        "MD": st.column_config.NumberColumn("MD", format="%.2f", required=True),
-    },
-)
-
-export_df = edited_df.dropna(subset=["WELL", "TOPS", "MD"]).copy()
-export_df["WELL"] = export_df["WELL"].astype(str).str.strip()
-export_df["TOPS"] = export_df["TOPS"].astype(str).str.strip()
+# Export persis 3 kolom: WELL, TOPS, MD (2 desimal)
+export_df = edited[["WELL", "TOPS", "MD"]].dropna().copy()
 export_df["MD"] = export_df["MD"].astype(float).map(lambda x: f"{x:.2f}")
-
 csv_bytes = export_df.to_csv(index=False).encode("utf-8")
 
-st.divider()
-dl1, dl2 = st.columns([2, 1])
-with dl1:
-    out_name = st.text_input("Nama File CSV", value="well_tops.csv")
-    if not out_name.endswith(".csv"):
-        out_name += ".csv"
-with dl2:
-    st.write("")
-    st.write("")
-    st.download_button(
-        "📥 Download CSV",
-        data=csv_bytes,
-        file_name=out_name,
-        mime="text/csv",
-        type="primary",
-        use_container_width=True,
-    )
-
-with st.expander("Preview Raw CSV"):
-    st.code(csv_bytes.decode("utf-8"), language="csv")
+st.download_button("📥 Download CSV (WELL, TOPS, MD)", csv_bytes, "well_tops.csv", "text/csv", type="primary")
