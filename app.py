@@ -5,7 +5,10 @@ import streamlit as st
 
 st.set_page_config(page_title="LAS → Well Tops CSV (ESCA Ready)", layout="wide")
 st.title("🛢️ LAS → Well Tops CSV (`WELL`, `TOPS`, `MD`)")
-st.caption("Standalone app untuk membaca file `.las`, mencocokkan referensi tops, membuat draft zona berurutan, lalu export CSV standar & ESCA-ready.")
+st.caption(
+    "Standalone app untuk membaca file `.las`, mencocokkan referensi tops, "
+    "membuat draft zona berurutan, lalu export CSV standar & ESCA-ready."
+)
 
 DEFAULT_TOP_NAMES = [
     "Z-A_TOP", "Z-A_BASE", "Z-B_SAND",
@@ -13,7 +16,12 @@ DEFAULT_TOP_NAMES = [
     "Z-E_TOP", "Z-E_PAY", "Z-E_BASE",
 ]
 
-CURVE_KEYWORDS = ("GR", "GRSG", "SGR", "CGR", "RHOB", "NPHI", "DT", "DTC", "DTS", "RT", "ILD", "RES")
+CURVE_KEYWORDS = (
+    "GR", "GRSG", "SGR", "CGR",
+    "RHOB", "NPHI",
+    "DT", "DTC", "DTS",
+    "RT", "ILD", "RES",
+)
 
 
 def norm_well(value: str) -> str:
@@ -90,8 +98,10 @@ def parse_las(file_bytes: bytes, filename: str) -> dict:
 
     max_cols = max(len(r) for r in rows)
     padded = [r + [np.nan] * (max_cols - len(r)) for r in rows]
-    cols = curves[:max_cols] if len(curves) >= max_cols else (
-        curves + [f"CURVE_{i}" for i in range(len(curves), max_cols)]
+    cols = (
+        curves[:max_cols]
+        if len(curves) >= max_cols
+        else curves + [f"CURVE_{i}" for i in range(len(curves), max_cols)]
     )
 
     df = pd.DataFrame(padded, columns=cols)
@@ -204,7 +214,14 @@ with c1:
 with c2:
     enable_snap = st.checkbox("Snap MD ke gradien kurva", value=False)
 with c3:
-    snap_tol = st.number_input("Radius snap (±m)", min_value=0.5, max_value=50.0, value=3.0, step=0.5, disabled=not enable_snap)
+    snap_tol = st.number_input(
+        "Radius snap (±m)",
+        min_value=0.5,
+        max_value=50.0,
+        value=3.0,
+        step=0.5,
+        disabled=not enable_snap,
+    )
 with c4:
     n_segments = st.number_input("Jumlah zona draft", min_value=2, max_value=30, value=8, step=1)
 
@@ -242,7 +259,11 @@ fallback_mode = st.selectbox(
 
 ref_norm = None
 if ref_file is not None:
-    ref_df = pd.read_csv(ref_file) if ref_file.name.lower().endswith(".csv") else pd.read_excel(ref_file)
+    ref_df = (
+        pd.read_csv(ref_file)
+        if ref_file.name.lower().endswith(".csv")
+        else pd.read_excel(ref_file)
+    )
     ref_df.columns = [str(c).strip().upper() for c in ref_df.columns]
     if {"WELL", "TOPS", "MD"}.issubset(ref_df.columns):
         ref_norm = ref_df.copy()
@@ -279,6 +300,94 @@ for p in parsed:
     for top_name, md_val, src in candidates:
         if strict_range and min_md is not None and max_md is not None and not (min_md <= md_val <= max_md):
             continue
+        final_md = snap_md_to_gradient(df, md_val, snap_tol) if enable_snap else md_val
+        rows_out.append({
+            "WELL": well,
+            "TOPS": top_name,
+            "MD": round(float(final_md), 2),
+            "SOURCE": src,
+        })
+
+out_df = pd.DataFrame(rows_out, columns=["WELL", "TOPS", "MD", "SOURCE"])
+if out_df.empty:
+    st.warning("Belum ada baris `WELL, TOPS, MD` yang dihasilkan. Cek tabel diagnostik atau ubah mode fallback.")
+    st.stop()
+
+st.subheader("Review & Edit (`WELL`, `TOPS`, `MD`)")
+edited = st.data_editor(
+    out_df,
+    num_rows="dynamic",
+    use_container_width=True,
+    hide_index=True,
+    column_config={
+        "WELL": st.column_config.TextColumn("WELL", required=True),
+        "TOPS": st.column_config.TextColumn("TOPS", required=True),
+        "MD": st.column_config.NumberColumn("MD", format="%.2f", required=True),
+        "SOURCE": st.column_config.TextColumn("SOURCE"),
+    },
+)
+
+export_df = edited[["WELL", "TOPS", "MD"]].dropna().copy()
+export_df["WELL"] = export_df["WELL"].astype(str).str.strip()
+export_df["TOPS"] = export_df["TOPS"].astype(str).str.strip()
+export_df["MD"] = pd.to_numeric(export_df["MD"], errors="coerce").round(2)
+export_df = export_df.dropna(subset=["MD"])
+
+csv_text = export_df.to_csv(index=False, lineterminator="\n")
+csv_bytes = csv_text.encode("utf-8")
+
+st.divider()
+dl1, dl2 = st.columns([2, 1])
+with dl1:
+    out_name = st.text_input("Nama File CSV Standar", value="well_tops.csv")
+    if not out_name.endswith(".csv"):
+        out_name += ".csv"
+with dl2:
+    st.write("")
+    st.write("")
+    st.download_button(
+        "📥 Download CSV Standar",
+        data=csv_bytes,
+        file_name=out_name,
+        mime="text/csv",
+        type="primary",
+        use_container_width=True,
+    )
+
+st.subheader("Export Khusus ESCA")
+esca_well_map_raw = st.text_area(
+    "Override nama WELL (opsional, format: NAMA_LAS=NAMA_ESCA per baris)",
+    placeholder="LS Land L.L.C. No. 1-7=WELL_01",
+    height=70,
+)
+well_overrides = {}
+for line in esca_well_map_raw.splitlines():
+    if "=" in line:
+        src_w, dst_w = line.split("=", 1)
+        well_overrides[src_w.strip()] = dst_w.strip()
+
+esca_df = export_df.copy()
+if well_overrides:
+    esca_df["WELL"] = esca_df["WELL"].replace(well_overrides)
+
+esca_df = (
+    esca_df.drop_duplicates(subset=["WELL", "TOPS", "MD"])
+    .sort_values(by=["WELL", "MD"], ascending=[True, True])
+    .reset_index(drop=True)
+)
+
+esca_csv_text = esca_df.to_csv(index=False, lineterminator="\n")
+st.download_button(
+    "📥 Download CSV (ESCA Ready)",
+    data=esca_csv_text.encode("utf-8"),
+    file_name="well_tops_esca.csv",
+    mime="text/csv",
+    use_container_width=True,
+)
+
+with st.expander("Preview Raw CSV (ESCA Ready)"):
+    st.code(esca_csv_text, language="csv")
+ continue
         final_md = snap_md_to_gradient(df, md_val, snap_tol) if enable_snap else md_val
         rows_out.append({
             "WELL": well,
